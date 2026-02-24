@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>AFK Snake Overlay</title>
+  <style>
+    :root{
+      --bg1:#05070b;
+      --bg2:#070b14;
+      --grid:rgba(255,255,255,.045);
+      --hud1:rgba(0,0,0,.45);
+      --hud2:rgba(0,0,0,0);
+      --text:rgba(255,255,255,.92);
+      --muted:rgba(255,255,255,.70);
+      --pill:rgba(255,255,255,.06);
+      --pillBorder:rgba(255,255,255,.09);
+      --shadow:rgba(0,0,0,.35);
+    }
+
+    html, body { height:100%; }
+    body{
+      margin:0;
+      height:100vh;
+      display:flex;
+      justify-content:center;
+      align-items:center;
+      background:#000;
+      overflow:hidden;
+      font-family: system-ui, -apple-system, Segoe UI, Arial, sans-serif;
+    }
+
+    /* HUD */
+    #hud{
+      position:fixed;
+      left:0; top:0; right:0;
+      padding:14px 16px;
+      display:flex;
+      gap:10px;
+      align-items:center;
+      justify-content:space-between;
+      color:var(--text);
+      background:linear-gradient(to bottom, var(--hud1), var(--hud2));
+      backdrop-filter: blur(6px);
+      pointer-events:none;
+      z-index:5;
+    }
+    #hudLeft, #hudRight{
+      display:flex;
+      gap:10px;
+      align-items:center;
+    }
+    .pill{
+      padding:9px 12px;
+      border-radius:14px;
+      background:var(--pill);
+      border:1px solid var(--pillBorder);
+      box-shadow: 0 10px 24px var(--shadow);
+      white-space:nowrap;
+      font-weight:700;
+      font-size:18px;
+      letter-spacing:.2px;
+    }
+    .pill small{
+      font-weight:700;
+      color:var(--muted);
+      margin-right:6px;
+      letter-spacing:.2px;
+    }
+
+    /* Center message */
+    #msg{
+      position:fixed;
+      inset:0;
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      color:#fff;
+      font-weight:900;
+      font-size:72px;
+      letter-spacing:1px;
+      text-shadow: 0 10px 40px rgba(0,0,0,.75);
+      opacity:0;
+      transform: scale(.98);
+      transition: opacity .18s ease, transform .18s ease;
+      pointer-events:none;
+      z-index:10;
+    }
+    #msg.show{ opacity:1; transform:scale(1); }
+
+    /* Game wrap (canvas centered; square field drawn inside canvas) */
+    .game-wrap{
+      position:relative;
+      display:flex;
+      justify-content:center;
+      align-items:center;
+    }
+
+    canvas{
+      display:block;
+      background:transparent;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="hud">
+    <div id="hudLeft">
+      <div class="pill"><small>🍎</small><span id="applesHud">0</span></div>
+      <div class="pill"><small>Длина</small><span id="lenHud">1</span></div>
+      <div class="pill"><small>Таймер</small><span id="timeHud">05:00</span></div>
+    </div>
+    <div id="hudRight">
+      <div class="pill"><small>✅ Побед</small><span id="winHud">0</span></div>
+      <div class="pill"><small>❌ Пораж</small><span id="defHud">0</span></div>
+    </div>
+  </div>
+
+  <div class="game-wrap">
+    <!-- Это холст под вертикал 9:16 -->
+    <canvas id="c" width="720" height="1280"></canvas>
+  </div>
+
+  <div id="msg"></div>
+
+<script>
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  // =========================
+  // CONFIG
+  // =========================
+  const W = canvas.width, H = canvas.height;
+
+  // Квадрат поля (должен делиться на box)
+  const FIELD = 600;           // 520/560/600/640 — подбирай
+  const FX = Math.floor((W - FIELD) / 2);
+  const FY = Math.floor((H - FIELD) / 2);
+
+  const box = 24;              // размер клетки
+  const radius = 10;           // скругление сегментов
+  const padding = 2;           // внутренний зазор
+  const speedMs = 70;          // скорость шага
+  const sessionMs = 5 * 60 * 1000; // 5 минут
+
+  // Максимум клеток
+  const CELLS = Math.floor(FIELD / box);
+  const MAX_LEN = CELLS * CELLS;
+
+  // Сколько яблок может лежать одновременно
+  const maxApplesOnField = 3;
+
+  // =========================
+  // STATE
+  // =========================
+  let snake = [];
+  let dir = "right";
+  let length = 1;
+  let running = true;
+
+  // вертикальный "принтер": 1 вниз, -1 вверх
+  let yDir = 1;
+
+  // яблоки и очередь на спавн (события лайков/подарков)
+  let apples = [];        // [{x,y}]
+  let appleQueue = 0;     // сколько яблок ещё надо поставить
+
+  // счет
+  let wins = 0;
+  let defeats = 0;
+
+  // таймер сессии
+  let sessionStart = performance.now();
+
+  // для плавной отрисовки (интерполяция между шагами)
+  let prevSnake = null;
+  let lastLogicTs = performance.now();
+
+  // HUD
+  const lenHud = document.getElementById("lenHud");
+  const timeHud = document.getElementById("timeHud");
+  const winHud = document.getElementById("winHud");
+  const defHud = document.getElementById("defHud");
+  const applesHud = document.getElementById("applesHud");
+  const msgEl = document.getElementById("msg");
+
+  // =========================
+  // HELPERS
+  // =========================
+  const clamp = (n,a,b) => Math.max(a, Math.min(b, n));
+  const lerp = (a,b,t) => a + (b-a)*t;
+
+  function showMsg(text, ms=1100){
+    msgEl.textContent = text;
+    msgEl.classList.add("show");
+    setTimeout(() => msgEl.classList.remove("show"), ms);
+  }
+
+  function fmtTime(msLeft){
+    msLeft = Math.max(0, msLeft);
+    const s = Math.floor(msLeft/1000);
+    const m = Math.floor(s/60);
+    const ss = String(s%60).padStart(2,"0");
+    return `${String(m).padStart(2,"0")}:${ss}`;
+  }
+
+  function cellToPxX(cx){ return FX + cx*box; }
+  function cellToPxY(cy){ return FY + cy*box; }
+
+  function pxToCellX(px){ return Math.floor((px - FX)/box); }
+  function pxToCellY(py){ return Math.floor((py - FY)/box); }
+
+  function inFieldCell(cx, cy){
+    return cx>=0 && cy>=0 && cx<CELLS && cy<CELLS;
+  }
+
+  function snakeCellsSet(){
+    const s = new Set();
+    for(const seg of snake){
+      const cx = pxToCellX(seg.x);
+      const cy = pxToCellY(seg.y);
+      s.add(cx + "," + cy);
+    }
+    return s;
+  }
+
+  // =========================
+  // TEXTURE (SCALES PATTERN)
+  // =========================
+  let scalePattern = null;
+
+  function makeScalePattern(){
+    const p = document.createElement("canvas");
+    p.width = 48; p.height = 48;
+    const g = p.getContext("2d");
+    g.clearRect(0,0,p.width,p.height);
+
+    // белые дуги
+    g.globalAlpha = 0.22;
+    g.strokeStyle = "rgba(255,255,255,.9)";
+    g.lineWidth = 2;
+    for(let y=0; y<=p.height; y+=12){
+      for(let x=0; x<=p.width; x+=12){
+        g.beginPath();
+        g.arc(x+6, y+10, 8, Math.PI, 0);
+        g.stroke();
+      }
+    }
+
+    // тёмные дуги (объем)
+    g.globalAlpha = 0.10;
+    g.strokeStyle = "rgba(0,0,0,.9)";
+    g.lineWidth = 2;
+    for(let y=0; y<=p.height; y+=12){
+      for(let x=0; x<=p.width; x+=12){
+        g.beginPath();
+        g.arc(x+6, y+10, 8, Math.PI, 0);
+        g.stroke();
+      }
+    }
+
+    return ctx.createPattern(p, "repeat");
+  }
+
+  scalePattern = makeScalePattern();
+
+  // =========================
+  // DRAW
+  // =========================
+  function roundedRect(x,y,w,h,r){
+    const rr = Math.min(r, w/2, h/2);
+    ctx.moveTo(x+rr,y);
+    ctx.arcTo(x+w,y,x+w,y+h,rr);
+    ctx.arcTo(x+w,y+h,x,y+h,rr);
+    ctx.arcTo(x,y+h,x,y,rr);
+    ctx.arcTo(x,y,x+w,y,rr);
+  }
+
+  function drawBackground(){
+    // градиент всей сцены
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, "#05070b");
+    g.addColorStop(1, "#070b14");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+
+    // затемнение вне поля
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,.55)";
+    ctx.fillRect(0,0,W,H);
+    ctx.clearRect(FX, FY, FIELD, FIELD);
+    ctx.restore();
+
+    // фон внутри поля
+    const gg = ctx.createLinearGradient(FX,FY,FX,FY+FIELD);
+    gg.addColorStop(0, "#05070b");
+    gg.addColorStop(1, "#070b14");
+    ctx.fillStyle = gg;
+    ctx.fillRect(FX, FY, FIELD, FIELD);
+
+    // сетка
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = "rgba(255,255,255,.045)";
+    ctx.lineWidth = 1;
+    for(let x=FX; x<=FX+FIELD; x+=box){
+      ctx.beginPath();
+      ctx.moveTo(x+0.5, FY);
+      ctx.lineTo(x+0.5, FY+FIELD);
+      ctx.stroke();
+    }
+    for(let y=FY; y<=FY+FIELD; y+=box){
+      ctx.beginPath();
+      ctx.moveTo(FX, y+0.5);
+      ctx.lineTo(FX+FIELD, y+0.5);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // виньетка внутри поля
+    ctx.save();
+    const v = ctx.createRadialGradient(
+      FX + FIELD/2, FY + FIELD/2, FIELD*0.10,
+      FX + FIELD/2, FY + FIELD/2, FIELD*0.75
+    );
+    v.addColorStop(0, "rgba(0,0,0,0)");
+    v.addColorStop(1, "rgba(0,0,0,.55)");
+    ctx.fillStyle = v;
+    ctx.fillRect(FX, FY, FIELD, FIELD);
+    ctx.restore();
+
+    // рамка поля
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,.08)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(FX+1, FY+1, FIELD-2, FIELD-2);
+    ctx.restore();
+  }
+
+  function drawApple(a){
+    const x = a.x, y = a.y;
+    const cxp = x + box/2;
+    const cyp = y + box/2;
+
+    // свечка
+    ctx.save();
+    ctx.shadowBlur = 22;
+    ctx.shadowColor = "rgba(255,70,70,.35)";
+    ctx.globalAlpha = 1;
+
+    // яблоко (кружок + блик)
+    ctx.beginPath();
+    ctx.fillStyle = "#ff3b3b";
+    ctx.arc(cxp, cyp, box*0.36, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.fillStyle = "rgba(255,255,255,.35)";
+    ctx.arc(cxp - box*0.10, cyp - box*0.12, box*0.13, 0, Math.PI*2);
+    ctx.fill();
+
+    // листик
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.fillStyle = "#39ff88";
+    ctx.ellipse(cxp + box*0.12, cyp - box*0.32, box*0.14, box*0.08, -0.6, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawApples(){
+    for(const a of apples) drawApple(a);
+  }
+
+  function getRenderSnake(now){
+    // интерполяция между prevSnake и snake
+    if(!prevSnake) return snake;
+
+    const t = clamp((now - lastLogicTs) / speedMs, 0, 1);
+
+    const out = [];
+    const n = snake.length;
+
+    for(let i=0;i<n;i++){
+      const a = prevSnake[i] || prevSnake[prevSnake.length-1] || snake[i];
+      const b = snake[i];
+      out.push({
+        x: lerp(a.x, b.x, t),
+        y: lerp(a.y, b.y, t),
+      });
+    }
+    return out;
+  }
+
+  function drawSnakeSmooth(points){
+    if(!points || points.length === 0) return;
+
+    const bodyW = box - padding*2; // толщина тела
+    const head = points[0];
+    const tail = points[points.length - 1];
+
+    const cx = (p) => p.x + box*0.5;
+    const cy = (p) => p.y + box*0.5;
+
+    // базовый градиент тела
+    const grad = ctx.createLinearGradient(cx(tail), cy(tail), cx(head), cy(head));
+    grad.addColorStop(0, "rgba(35, 200, 110, 0.82)");
+    grad.addColorStop(1, "rgba(110, 255, 180, 0.95)");
+
+    ctx.save();
+
+    // мягкая тень, чтобы тело было “цельным”
+    ctx.shadowBlur = 18;
+    ctx.shadowColor = "rgba(0,0,0,0.55)";
+    ctx.shadowOffsetY = 10;
+
+    // тело-трубка
+    ctx.lineCap = "round";
+    ctx.lineJoin = "bevel";
+    ctx.lineWidth = bodyW;
+    ctx.strokeStyle = grad;
+
+    ctx.beginPath();
+    ctx.moveTo(cx(points[0]), cy(points[0]));
+    for(let i=1;i<points.length;i++){
+      ctx.lineTo(cx(points[i]), cy(points[i]));
+    }
+    ctx.stroke();
+
+    // текстура чешуи поверх (паттерн)
+    if(scalePattern){
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 0.28;
+      ctx.lineWidth = Math.max(2, bodyW * 0.92);
+      ctx.strokeStyle = scalePattern;
+      ctx.globalCompositeOperation = "source-over";
+      ctx.beginPath();
+      ctx.moveTo(cx(points[0]), cy(points[0]));
+      for(let i=1;i<points.length;i++){
+        ctx.lineTo(cx(points[i]), cy(points[i]));
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    // блик поверх (делает “премиум”)
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = Math.max(2, bodyW * 0.35);
+    ctx.strokeStyle = "rgba(255,255,255,0.70)";
+    ctx.beginPath();
+    ctx.moveTo(cx(points[0]), cy(points[0]));
+    for(let i=1;i<points.length;i++){
+      ctx.lineTo(cx(points[i]), cy(points[i]));
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // голова (чтобы не была просто кругом “пластик”)
+    const hx = cx(head), hy = cy(head);
+    const hr = bodyW * 0.62;
+
+    const hg = ctx.createRadialGradient(hx - hr*0.3, hy - hr*0.3, hr*0.2, hx, hy, hr*1.2);
+    hg.addColorStop(0, "rgba(170,255,220,1)");
+    hg.addColorStop(1, "rgba(40,220,120,1)");
+
+    ctx.shadowBlur = 22;
+    ctx.shadowColor = "rgba(70,255,120,0.25)";
+    ctx.fillStyle = hg;
+    ctx.beginPath();
+    ctx.arc(hx, hy, hr, 0, Math.PI*2);
+    ctx.fill();
+
+    // глазки
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.beginPath(); ctx.arc(hx - hr*0.30, hy - hr*0.12, hr*0.14, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(hx + hr*0.30, hy - hr*0.12, hr*0.14, 0, Math.PI*2); ctx.fill();
+
+    // ротик
+    ctx.strokeStyle = "rgba(0,0,0,0.35)";
+    ctx.lineWidth = Math.max(2, hr*0.22);
+    ctx.beginPath();
+    ctx.arc(hx, hy + hr*0.18, hr*0.28, 0, Math.PI);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // небольшие искры при поедании
+  const sparks = [];
+  const maxSparks = 140;
+  function addSparks(px,py,count){
+    for(let i=0;i<count;i++){
+      if(sparks.length>maxSparks) sparks.shift();
+      sparks.push({
+        x:px, y:py,
+        vx:(Math.random()*2-1)*2.2,
+        vy:(Math.random()*2-1)*2.2,
+        life: 24 + Math.random()*14
+      });
+    }
+  }
+
+  function drawSparks(){
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    for(const s of sparks){
+      ctx.globalAlpha = Math.max(0, s.life/38);
+      ctx.fillStyle = "rgba(120,255,190,.9)";
+      ctx.fillRect(s.x, s.y, 2, 2);
+      s.x += s.vx;
+      s.y += s.vy;
+      s.vx *= 0.98;
+      s.vy *= 0.98;
+      s.life -= 1;
+    }
+    ctx.restore();
+    // чистим мёртвые
+    for(let i=sparks.length-1;i>=0;i--){
+      if(sparks[i].life<=0) sparks.splice(i,1);
+    }
+  }
+
+  // =========================
+  // APPLES LOGIC
+  // =========================
+  function isCellOccupied(cx,cy){
+    // snake
+    for(const seg of snake){
+      const sx = pxToCellX(seg.x);
+      const sy = pxToCellY(seg.y);
+      if(sx===cx && sy===cy) return true;
+    }
+    // apples
+    for(const a of apples){
+      const ax = pxToCellX(a.x);
+      const ay = pxToCellY(a.y);
+      if(ax===cx && ay===cy) return true;
+    }
+    return false;
+  }
+
+  function spawnApple(){
+    // ищем свободную клетку (ограничим попытки)
+    for(let tries=0; tries<800; tries++){
+      const cx = Math.floor(Math.random()*CELLS);
+      const cy = Math.floor(Math.random()*CELLS);
+      if(!isCellOccupied(cx,cy)){
+        apples.push({ x: cellToPxX(cx), y: cellToPxY(cy) });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function refillApplesFromQueue(){
+    while(apples.length < maxApplesOnField && appleQueue > 0){
+      if(spawnApple()) appleQueue--;
+      else break;
+    }
+  }
+
+  // сервер прислал "grow" -> мы НЕ растим длину, а добавляем яблок(и)
+  function onGrowEvent(amount=1){
+    appleQueue += Math.max(1, amount|0);
+    refillApplesFromQueue();
+  }
+
+  // =========================
+  // GAME FLOW
+  // =========================
+  function reset(resultText){
+    if(resultText) showMsg(resultText, 1200);
+
+    // стартовая позиция — верх поля
+    const startCx = Math.floor(CELLS/2);
+    const startCy = 0;
+
+    snake = [{ x: cellToPxX(startCx), y: cellToPxY(startCy) }];
+    dir = "right";
+    yDir = 1;
+    length = 1;
+    apples = [];
+    appleQueue = 0;
+    running = true;
+    sessionStart = performance.now();
+
+    // HUD
+    lenHud.textContent = String(length);
+    applesHud.textContent = "0";
+    timeHud.textContent = "05:00";
+    winHud.textContent = String(wins);
+    defHud.textContent = String(defeats);
+  }
+
+  function win(){
+    wins++;
+    running = false;
+    winHud.textContent = String(wins);
+    setTimeout(() => reset("WIN ✅"), 900);
+  }
+
+  function defeat(){
+    defeats++;
+    running = false;
+    defHud.textContent = String(defeats);
+    setTimeout(() => reset("DEFEAT ❌"), 900);
+  }
+
+  // =========================
+  // MAIN STEP (movement + rules)
+  // =========================
+  function stepLogic(){
+    if(!running) return;
+
+    // снимок позиции до шага для плавной отрисовки
+    prevSnake = snake.map(p => ({x:p.x, y:p.y}));
+    lastLogicTs = performance.now();
+
+    // Таймер
+    const now = performance.now();
+    const elapsed = now - sessionStart;
+    const left = sessionMs - elapsed;
+    timeHud.textContent = fmtTime(left);
+
+    if(left <= 0){
+      // если 5 минут прошло и не заполнили — победа
+      win();
+      return;
+    }
+
+    // следующее положение головы
+    let nx = snake[0].x;
+    let ny = snake[0].y;
+
+    if(dir === "right") nx += box;
+    if(dir === "left")  nx -= box;
+
+    // “принтер” в границах квадрата
+    if(nx >= FX + FIELD - box){
+      dir = "left";
+      nx = FX + FIELD - box;
+      ny += box * yDir;
+    } else if(nx < FX){
+      dir = "right";
+      nx = FX;
+      ny += box * yDir;
+    }
+
+    // разворот по вертикали в границах квадрата
+    if(ny >= FY + FIELD - box){
+      yDir = -1;          // вверх
+      ny = FY + FIELD - box;
+    } else if(ny <= FY){
+      yDir = 1;           // вниз
+      ny = FY;
+    }
+
+    // добавили голову
+    snake.unshift({x:nx, y:ny});
+
+    // яблоко съели?
+    for(let i=apples.length-1;i>=0;i--){
+      if(apples[i].x === nx && apples[i].y === ny){
+        apples.splice(i,1);
+        length += 1;
+        lenHud.textContent = String(length);
+
+        // искры
+        addSparks(nx + box/2, ny + box/2, 26);
+
+        // после поедания — если есть очередь, добьём до лимита
+        refillApplesFromQueue();
+        break;
+      }
+    }
+
+    // хвост подрезаем
+    while(snake.length > length) snake.pop();
+
+    // поражение: заполнили всё поле
+    if(length >= MAX_LEN){
+      defeat();
+      return;
+    }
+
+    // HUD яблок
+    applesHud.textContent = String(apples.length + appleQueue);
+  }
+
+  // =========================
+  // RENDER LOOP
+  // =========================
+  let lastStep = performance.now();
+
+  function frame(){
+    const now = performance.now();
+
+    // draw
+    drawBackground();
+    drawApples();
+    drawSparks();
+    drawSnakeSmooth(getRenderSnake(now));
+
+    // step timing (логика по сетке)
+    if(now - lastStep >= speedMs){
+      lastStep = now;
+      stepLogic();
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  // =========================
+  // WEBSOCKET: server.js -> overlay
+  // =========================
+  // Ожидаем JSON:
+  // { "type":"grow", "amount": 1 }
+  // amount = сколько яблок добавить в очередь
+  function connectWS(){
+    try{
+      const ws = new WebSocket("ws://" + location.host);
+      ws.onopen = () => { /* ok */ };
+      ws.onmessage = (ev) => {
+        try{
+          const data = JSON.parse(ev.data);
+          if(data.type === "grow") onGrowEvent(data.amount || 1);
+        }catch(e){}
+      };
+      ws.onclose = () => setTimeout(connectWS, 800);
+      ws.onerror = () => { try{ ws.close(); }catch(e){} };
+    }catch(e){
+      setTimeout(connectWS, 800);
+    }
+  }
+
+  // START
+  reset();
+  connectWS();
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html
+  // =========================
+  // SNAKE TEXTURE (subtle)
+  // =========================
+  const snakeTex = (() => {
+    const t = document.createElement("canvas");
+    t.width = 64; t.height = 64;
+    const g = t.getContext("2d");
+    g.clearRect(0,0,64,64);
+
+    // dark specks
+    g.fillStyle = "rgba(0,0,0,0.22)";
+    for(let i=0;i<260;i++){
+      const x = Math.random()*64, y = Math.random()*64;
+      const r = Math.random()*1.2 + 0.2;
+      g.beginPath(); g.arc(x,y,r,0,Math.PI*2); g.fill();
+    }
+
+    // bright micro highlights
+    g.fillStyle = "rgba(255,255,255,0.08)";
+    for(let i=0;i<120;i++){
+      const x = Math.random()*64, y = Math.random()*64;
+      const w = Math.random()*2.5 + 0.6, h = Math.random()*0.9 + 0.2;
+      g.fillRect(x,y,w,h);
+    }
+
+    // faint diagonal scales
+    g.strokeStyle = "rgba(255,255,255,0.06)";
+    g.lineWidth = 1;
+    for(let y=0;y<64;y+=8){
+      g.beginPath();
+      g.moveTo(-10,y+6);
+      g.lineTo(74,y-6);
+      g.stroke();
+    }
+    return ctx.createPattern(t, "repeat");
+  })();
+
+>
